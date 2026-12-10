@@ -5,6 +5,8 @@ from urllib.request import urlopen, Request
 from urllib.parse import urlencode, urlparse
 import xml.etree.ElementTree as ET
 import re
+import html
+from html.parser import HTMLParser
 from email.utils import parsedate_to_datetime
 import numpy as np
 import pandas as pd
@@ -466,27 +468,82 @@ def quote_card(asset, quotes, daily):
         st.metric(asset, "—")
 
 
+class FeedImageParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.image = ""
+    def handle_starttag(self, tag, attrs):
+        if tag == "img" and not self.image:
+            self.image = dict(attrs).get("src", "") or ""
+
+
+def safe_https(value):
+    try:
+        return isinstance(value, str) and urlparse(value).scheme == "https" and bool(urlparse(value).hostname)
+    except ValueError:
+        return False
+
+
 @st.cache_data(ttl=900)
 def news_feed(asset):
-    query = "cryptocurrency" if asset == "All" else COIN_IDS[asset] + " cryptocurrency"
-    url = "https://news.google.com/rss/search?" + urlencode({"q": query + " when:7d", "hl":"en-US", "gl":"US", "ceid":"US:en"})
-    try:
-        with urlopen(Request(url, headers={"User-Agent":"CryptoTrack/1.0"}), timeout=10) as response:
+    # Publisher RSS feeds often include genuine article thumbnails.
+    feeds = [
+        ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+        ("Cointelegraph", "https://cointelegraph.com/rss"),
+        ("Decrypt", "https://decrypt.co/feed"),
+    ]
+    aliases = {"BTC": ["bitcoin", "btc"], "ETH": ["ethereum", "eth", "ether"],
+               "XRP": ["xrp", "ripple"], "ADA": ["cardano", "ada"],
+               "DOGE": ["dogecoin", "doge"], "DOT": ["polkadot", "dot"],
+               "LTC": ["litecoin", "ltc"]}
+    rows = []
+    def read_feed(source, url):
+        with urlopen(Request(url, headers={"User-Agent":"Mozilla/5.0 CryptoTrack/1.0"}), timeout=5) as response:
             root = ET.fromstring(response.read(2_000_000))
-        rows = []
+        result = []
         for item in root.findall("./channel/item"):
             title = item.findtext("title", "").strip()
-            source = item.findtext("source", "Unknown source")
+            publisher = item.findtext("source", source)
             link = item.findtext("link", "")
-            if not title or urlparse(link).scheme != "https": continue
+            if not title or not safe_https(link): continue
             try: date = pd.Timestamp(parsedate_to_datetime(item.findtext("pubDate", ""))).tz_convert("UTC")
             except Exception: continue
             if date < pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=7): continue
-            headline = title.removesuffix(" - " + source)
-            rows.append(dict(title=headline, source=source, link=link, date=date, sentiment=headline_sentiment(headline)))
-        return sorted({r["title"]:r for r in rows}.values(), key=lambda r:r["date"], reverse=True)[:40], None
-    except Exception as exc:
-        return [], str(exc)
+            headline = title.removesuffix(" - " + publisher)
+            description = item.findtext("description", "")
+            if asset != "All" and source != "Google News":
+                words = set(re.findall(r"[a-z]+", (headline + " " + description).lower()))
+                if not words.intersection(aliases[asset]): continue
+            thumbnail = ""
+            for node in item.iter():
+                kind = node.tag.split("}")[-1]
+                candidate = node.get("url", "")
+                if kind in ("thumbnail", "content", "enclosure") and safe_https(candidate):
+                    if kind == "thumbnail" or node.get("medium") == "image" or node.get("type", "").startswith("image/"):
+                        thumbnail = candidate
+                        break
+            if not thumbnail:
+                parser = FeedImageParser()
+                parser.feed(description)
+                if safe_https(parser.image): thumbnail = parser.image
+            result.append(dict(title=headline, source=publisher, link=link, date=date,
+                               sentiment=headline_sentiment(headline), image=thumbnail))
+        return result
+    from concurrent.futures import ThreadPoolExecutor
+    def attempt(feed):
+        try: return read_feed(*feed)
+        except Exception: return []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for batch in pool.map(attempt, feeds): rows.extend(batch)
+    if len(rows) < 6:
+        query = "cryptocurrency" if asset == "All" else COIN_IDS[asset] + " cryptocurrency"
+        url = "https://news.google.com/rss/search?" + urlencode({"q":query + " when:7d", "hl":"en-US", "gl":"US", "ceid":"US:en"})
+        rows.extend(attempt(("Google News", url)))
+    unique = {}
+    for r in rows:
+        key = r["title"].casefold()
+        if key not in unique or (r["image"] and not unique[key]["image"]): unique[key] = r
+    return sorted(unique.values(), key=lambda r:r["date"], reverse=True)[:40], None if rows else "No feed results"
 
 
 def headline_sentiment(title):
@@ -498,6 +555,7 @@ def headline_sentiment(title):
     return "Positive" if score > 0 else "Negative" if score < 0 else "Neutral"
 
 
+@st.cache_data(ttl=60)
 def market_frame(asset):
     raw = read_parquet(PROCESSED_DIR / f"{asset}_features.parquet")
     if raw is None or not {"timestamp", "close"}.issubset(raw.columns):
@@ -584,7 +642,7 @@ THEMES = {
     "Midnight": ("#080c21", "#151b36", "#e0e7ff", "#a5b4fc", "#818cf8", "#343c65"),
     "AMOLED": ("#000000", "#121212", "#ffffff", "#a3a3a3", "#34d399", "#303030"),
 }
-brand, currency_col, theme_col = st.columns([4, 1, 1])
+brand, currency_col, theme_col = st.columns([3, 1, 1], vertical_alignment="center")
 with currency_col:
     requested_currency = st.selectbox("Currency", ["USD", "INR", "EUR"], key="display_currency")
 fx_rate, fx_date = exchange_rate(requested_currency)
@@ -596,7 +654,7 @@ elif fx_date:
     st.caption(f"Historical chart conversion: 1 USD = {fx_rate:.4f} {currency} · rate date {fx_date}. Live quotes use CoinGecko currency prices.")
 with brand:
     st.markdown("## ₿ CryptoTrack")
-    st.caption("Markets · Predictions · Portfolio")
+    st.caption("Follow the market. Explore the next move.")
 with theme_col:
     selected_theme = st.selectbox("Theme", list(THEMES), key="site_theme")
 bg, panel, fg, muted, accent, border = THEMES[selected_theme]
@@ -614,6 +672,23 @@ st.markdown(f"""
 [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {{background:{accent};}}
 [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p {{color:{bg}; font-weight:600;}}
 [data-testid="stRadio"] [role="radiogroup"] label > div:first-child {{display:none;}}
+
+.ct-news-grid {{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;align-items:stretch;}}
+.ct-story {{display:flex;flex-direction:column;min-width:0;background:{panel};border:1px solid {border};border-radius:14px;overflow:hidden;transition:transform .18s,border-color .18s;}}
+.ct-story:hover {{transform:translateY(-2px);border-color:{accent};}}
+.ct-picture {{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:16/9;background:linear-gradient(135deg,#172554,#334155);color:white!important;text-decoration:none!important;overflow:hidden;}}
+.ct-picture img {{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;}}
+.ct-story-body {{display:flex;flex:1;flex-direction:column;gap:10px;padding:16px;}}
+.ct-meta {{font-size:.75rem;color:{muted};overflow-wrap:anywhere;}}
+.ct-sentiment {{font-size:.78rem;font-weight:600;}}
+.ct-headline {{font-size:1rem;line-height:1.45;font-weight:650;color:{fg}!important;text-decoration:none!important;overflow-wrap:anywhere;}}
+.ct-headline:hover {{color:{accent}!important;}}
+.ct-read {{margin-top:auto;padding-top:8px;color:{accent}!important;font-size:.85rem;text-decoration:none!important;}}
+[data-testid="stButton"] button {{min-height:2.5rem;border-radius:9px;}}
+[data-testid="stMetricValue"] {{font-size:clamp(1.15rem,2vw,1.85rem);}}
+[data-testid="stMetricValue"] > div {{overflow-wrap:anywhere;white-space:normal;}}
+@media(max-width:1050px) {{.ct-news-grid {{grid-template-columns:repeat(2,minmax(0,1fr));}}}}
+@media(max-width:650px) {{.ct-news-grid {{grid-template-columns:minmax(0,1fr);gap:14px;}} .block-container {{padding-left:1rem;padding-right:1rem;}} [data-testid="stRadio"] [role="radiogroup"] label {{padding:6px 8px;}}}}
 </style>
 """, unsafe_allow_html=True)
 
@@ -625,7 +700,7 @@ def themed_chart(fig, **kwargs):
 
 page = st.radio(
     "Navigation",
-    ["Overview", "Market Analytics", "Latest Predictions", "Crypto Prediction", "Portfolio Allocation", "News & Sentiment", "Model Performance", "Prediction Tracking", "Backtesting"],
+    ["Overview", "Market Analytics", "Latest Predictions", "Crypto Prediction", "Portfolio Allocation", "About & Support"],
     horizontal=True, label_visibility="collapsed", key="main_navigation",
 )
 st.divider()
@@ -635,10 +710,13 @@ st.divider()
 # ============================================================
 
 if page == "Overview":
-    st.title("Market Overview")
-    st.caption(f"Latest market quotes · {currency} · CoinGecko · cached for 2 minutes")
-    if st.button("↻ Refresh overview"):
+    heading, action = st.columns([4, 1], vertical_alignment="center")
+    with heading:
+        st.title("Market Overview")
+        st.caption(f"Latest prices in {currency} · CoinGecko")
+    if action.button("↻ Refresh prices", use_container_width=True):
         read_parquet.clear()
+        market_frame.clear()
         load_latest_sqlite_predictions.clear()
         live_quotes.clear()
     quotes, error = live_quotes()
@@ -658,12 +736,47 @@ if page == "Overview":
     else:
         st.caption("No stored forecasts available.")
 
+    st.divider()
+    st.subheader("Crypto News & Sentiment")
+    st.caption("Catch up on the stories shaping the crypto market.")
+    left, middle, right = st.columns([2, 2, 1], vertical_alignment="bottom")
+    asset = left.selectbox("Cryptocurrency", ["All"] + ASSETS, key="news_asset", format_func=lambda a: "All cryptocurrencies" if a == "All" else a)
+    selected = middle.selectbox("Sentiment", ["All", "Positive", "Neutral", "Negative"], key="news_sentiment", format_func=lambda a: "All sentiments" if a == "All" else a)
+    if right.button("↻ Refresh news", use_container_width=True):
+        news_feed.clear()
+    articles, error = news_feed(asset)
+    if not articles:
+        st.caption("News is temporarily unavailable. Try refreshing later." if error else "No recent headlines found.")
+    else:
+        filtered = [r for r in articles if selected == "All" or r["sentiment"] == selected]
+        limit = st.session_state.get("news_visible", 6)
+        if not filtered:
+            st.caption("No stories match these filters.")
+        cards = []
+        for article in filtered[:limit]:
+            sentiment = article["sentiment"]
+            tone = {"Positive":"#16a34a", "Negative":"#dc2626", "Neutral":"#64748b"}[sentiment]
+            esc = lambda value: html.escape(str(value), quote=True)
+            image_url = article.get("image", "")
+            picture = (f'<img src="{esc(image_url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">' if safe_https(image_url) else "")
+            cards.append(f'<article class="ct-story"><a class="ct-picture" href="{esc(article["link"])}" target="_blank" rel="noopener noreferrer"><span>CryptoTrack · News</span>{picture}</a><div class="ct-story-body"><div class="ct-meta">{esc(article["source"])} · {article["date"]:%d %b, %H:%M} UTC</div><span class="ct-sentiment" style="color:{tone}">● {sentiment}</span><a class="ct-headline" href="{esc(article["link"])}" target="_blank" rel="noopener noreferrer">{esc(article["title"])}</a><a class="ct-read" href="{esc(article["link"])}" target="_blank" rel="noopener noreferrer">Read story ↗</a></div></article>')
+        if cards:
+            st.markdown('<div class="ct-news-grid">' + ''.join(cards) + '</div>', unsafe_allow_html=True)
+            if len(filtered) > limit:
+                if st.button("Show more stories", key="more_news", use_container_width=True):
+                    st.session_state.news_visible = limit + 6
+                    st.rerun()
+            st.caption("Sentiment labels reflect headline keywords, not full-article analysis or price forecasts.")
+
 
 elif page == "Market Analytics":
-    st.title("Market Analytics")
-    st.caption(f"Latest quotes · {currency} · CoinGecko; charts use daily candles")
-    if st.button("↻ Refresh market data", key="refresh_market"):
+    heading, action = st.columns([4, 1], vertical_alignment="center")
+    with heading:
+        st.title("Market Analytics")
+        st.caption(f"Latest quotes in {currency} · Daily price charts")
+    if action.button("↻ Refresh market data", key="refresh_market", use_container_width=True):
         read_parquet.clear()
+        market_frame.clear()
         live_quotes.clear()
     quotes, error = live_quotes()
     if error: st.caption("Live quotes unavailable; showing available daily closes.")
@@ -738,29 +851,6 @@ elif page == "Market Analytics":
         st.caption("No stored daily forecast for this asset.")
     st.download_button("Download selected market data (USD CSV)",view.to_csv(index=False).encode("utf-8"),file_name=f"{asset}_{period}_market.csv",mime="text/csv")
 
-
-
-elif page == "News & Sentiment":
-    st.title("Crypto News & Sentiment")
-    left, right = st.columns([3,1])
-    asset = left.selectbox("Cryptocurrency", ["All"] + ASSETS, key="news_asset")
-    if right.button("Refresh news"):
-        news_feed.clear()
-    articles, error = news_feed(asset)
-    if not articles:
-        st.caption("News feed unavailable. Try refreshing later." if error else "No recent headlines found.")
-    else:
-        counts = pd.Series([r["sentiment"] for r in articles]).value_counts()
-        for col, label in zip(st.columns(3), ["Positive", "Neutral", "Negative"]):
-            col.metric(label, int(counts.get(label, 0)))
-        st.caption("Headline keyword sentiment only; not full-article analysis or a model forecast.")
-        selected = st.selectbox("Sentiment filter", ["All", "Positive", "Neutral", "Negative"])
-        for article in articles:
-            if selected != "All" and article["sentiment"] != selected: continue
-            st.text(article["title"])
-            st.caption(f"{article['source']} · {article['date']:%Y-%m-%d %H:%M} UTC · {article['sentiment']}")
-            st.markdown(f"[Read article]({article['link']})")
-            st.divider()
 
 
 elif page == "Latest Predictions":
@@ -1052,312 +1142,6 @@ elif page == "Crypto Prediction":
                 "market_twitter_trends",
             }:
                 pass
-
-# ============================================================
-# MODEL PERFORMANCE
-# ============================================================
-
-elif page == "Prediction Tracking":
-    st.title("Prediction Tracking")
-    st.caption("Daily stored forecasts and verified next-day outcomes")
-    if st.button("Refresh tracking"):
-        load_stored_predictions.clear()
-        load_prediction_evaluation_details.clear()
-        read_csv.clear()
-        read_parquet.clear()
-    cols = st.columns(3)
-    asset_filter = cols[0].selectbox("Asset", ["All assets"] + ASSETS, key="tracking_asset")
-    model = cols[1].selectbox("Model inputs", list(FEATURE_SETS), key="tracking_model")
-    period = cols[2].selectbox("Period", ["7 days", "30 days", "90 days", "All"], index=1, key="tracking_period")
-    stored = load_stored_predictions(FEATURE_SETS[model]).copy()
-    if stored.empty:
-        st.caption("No daily forecasts stored for this model.")
-    else:
-        stored["prediction_date"] = pd.to_datetime(stored["prediction_date"], errors="coerce", utc=True).dt.tz_convert(None).dt.normalize()
-        stored["probability_up"] = pd.to_numeric(stored["probability_up"], errors="coerce")
-        stored = stored.dropna(subset=["prediction_date", "probability_up"])
-        stored = stored[stored["probability_up"].between(0, 1)].drop_duplicates(["asset", "prediction_date"], keep="last")
-        if asset_filter != "All assets":
-            stored = stored[stored["asset"] == asset_filter]
-        if stored.empty:
-            st.caption("No forecasts for this selection.")
-        else:
-            newest = stored["prediction_date"].max()
-            generated = pd.to_datetime(stored["generated_at_utc"], errors="coerce", utc=True).max()
-            age = (pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - newest).days
-            st.caption(f"Latest forecast date: {newest:%Y-%m-%d} · {age} calendar days ago · Generated (UTC): {generated}")
-            if period != "All":
-                stored = stored[stored["prediction_date"] >= newest - pd.Timedelta(days=int(period.split()[0])-1)]
-            history = stored.copy()
-            # Join by prediction ID where possible, never infer an outcome from a missing evaluation.
-            details = load_prediction_evaluation_details()
-            history["actual_up"] = np.nan
-            if details is not None and not details.empty and "actual_up" in details:
-                d = details.copy()
-                if "prediction_id" in d and "id" in history:
-                    d = d.drop_duplicates("prediction_id", keep="last")
-                    history["actual_up"] = history["id"].map(d.set_index("prediction_id")["actual_up"])
-                elif {"asset", "prediction_date", "experiment", "probability_up", "direction"}.issubset(d.columns):
-                    d["prediction_date"] = pd.to_datetime(d["prediction_date"], errors="coerce", utc=True).dt.tz_convert(None).dt.normalize()
-                    keys = ["asset", "prediction_date", "experiment", "direction"]
-                    d = d.drop_duplicates(keys, keep="last")
-                    history = history.drop(columns="actual_up").merge(d[keys + ["actual_up", "probability_up"]].rename(columns={"probability_up":"evaluated_probability"}), on=keys, how="left")
-                    history.loc[~np.isclose(history["probability_up"], pd.to_numeric(history["evaluated_probability"], errors="coerce"), atol=1e-9, rtol=0), "actual_up"] = np.nan
-            history["actual_up"] = pd.to_numeric(history["actual_up"], errors="coerce")
-            history["Actual"] = history["actual_up"].map({1: "UP", 0: "DOWN"}).fillna("Pending / unavailable")
-            history["Predicted"] = history["direction"].astype(str).str.upper()
-            known = history["actual_up"].isin([0, 1]) & history["Predicted"].isin(["UP", "DOWN"])
-            history["Result"] = np.where(known, np.where(history["Predicted"] == history["Actual"], "Correct", "Incorrect"), "Pending / unavailable")
-            correct = int(history["Result"].eq("Correct").sum())
-            incorrect = int(history["Result"].eq("Incorrect").sum())
-            metrics = st.columns(5)
-            for col, label, value in zip(metrics, ["Forecasts", "Correct", "Incorrect", "Pending / unavailable", "Accuracy"], [len(history), correct, incorrect, len(history)-correct-incorrect, pct(correct/(correct+incorrect), 1) if correct+incorrect else "—"]):
-                col.metric(label, value)
-            fig = px.line(history.sort_values("prediction_date"), x="prediction_date", y="probability_up", color="asset", markers=True, title="UP probability history")
-            fig.add_hline(y=0.5, line_dash="dash")
-            fig.update_yaxes(tickformat=".0%", range=[0, 1])
-            themed_chart(fig, use_container_width=True)
-            evaluated = history.loc[known].copy()
-            if not evaluated.empty:
-                evaluated["correct"] = evaluated["Result"].eq("Correct").astype(int)
-                daily = evaluated.groupby("prediction_date")["correct"].agg(["sum", "count"]).sort_index()
-                daily["accuracy"] = daily["sum"] / daily["count"]
-                daily["rolling"] = daily["sum"].rolling("7D").sum() / daily["count"].rolling("7D").sum()
-                fig = px.line(daily.reset_index(), x="prediction_date", y=["accuracy", "rolling"], markers=True, title="Daily and trailing 7-day accuracy")
-                fig.update_yaxes(tickformat=".0%", range=[0, 1])
-                themed_chart(fig, use_container_width=True)
-                comparison = pd.crosstab(evaluated["Actual"], evaluated["Predicted"]).reindex(index=["UP", "DOWN"], columns=["UP", "DOWN"], fill_value=0)
-                fig = go.Figure(go.Heatmap(z=comparison.values, x=comparison.columns.tolist(), y=comparison.index.tolist(), text=comparison.values, texttemplate="%{text}", colorscale="Blues"))
-                fig.update_layout(title="Actual vs predicted direction", xaxis_title="Predicted", yaxis_title="Actual")
-                themed_chart(fig, use_container_width=True)
-            st.subheader("Forecast history")
-            result_filter = st.selectbox("Result", ["All", "Correct", "Incorrect", "Pending / unavailable"], key="tracking_result")
-            table = history.sort_values("prediction_date", ascending=False)[["prediction_date", "asset", "probability_up", "Predicted", "Actual", "Result", "generated_at_utc"]]
-            if result_filter != "All":
-                table = table[table["Result"] == result_filter]
-            st.dataframe(table, hide_index=True, use_container_width=True, column_config={"probability_up": st.column_config.NumberColumn("UP probability", format="%.3f")})
-            st.download_button("Download forecast history CSV", table.to_csv(index=False).encode("utf-8"), "cryptotrack_prediction_history.csv", "text/csv")
-
-
-elif page == "Model Performance":
-
-    st.title("📊 Model Performance")
-    st.write(
-        "Out-of-sample performance calculated only after a stored prediction "
-        "has a known next-day market outcome."
-    )
-
-    if st.button("↻ Refresh evaluation metrics"):
-        load_prediction_evaluation_summary.clear()
-        load_prediction_evaluation_details.clear()
-        read_csv.clear()
-
-    evaluation = load_prediction_evaluation_summary()
-    details = load_prediction_evaluation_details()
-
-    if evaluation is None or evaluation.empty:
-        st.caption(
-            "No evaluated predictions available yet."
-        )
-    else:
-        evaluation = evaluation.copy()
-        if "scope" not in evaluation.columns:
-            evaluation["scope"] = "OVERALL"
-        overall_rows = evaluation[
-            evaluation["scope"].astype(str).str.upper().eq("OVERALL")
-        ]
-        selected = overall_rows.iloc[0] if not overall_rows.empty else evaluation.iloc[0]
-
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Evaluated Predictions", str(int(selected.get("observations", 0))))
-        c2.metric("Accuracy", pct(selected.get("accuracy"), 1))
-        c3.metric("Precision (UP)", pct(selected.get("precision_up"), 1))
-        c4.metric("Recall (UP)", pct(selected.get("recall_up"), 1))
-        c5.metric("Brier Score", num(selected.get("brier_score"), 4))
-
-        st.markdown("### Performance by cryptocurrency")
-        asset_metrics = evaluation[
-            ~evaluation["scope"].astype(str).str.upper().eq("OVERALL")
-        ].copy()
-        metric_cols = [c for c in [
-            "scope", "observations", "accuracy", "precision_up",
-            "recall_up", "f1_up", "brier_score"
-        ] if c in asset_metrics.columns]
-        if not asset_metrics.empty and metric_cols:
-            display = asset_metrics[metric_cols].rename(columns={
-                "scope": "Asset", "observations": "Observations",
-                "accuracy": "Accuracy", "precision_up": "Precision UP",
-                "recall_up": "Recall UP", "f1_up": "F1 UP",
-                "brier_score": "Brier Score",
-            })
-            for col in ["Accuracy", "Precision UP", "Recall UP", "F1 UP"]:
-                if col in display.columns:
-                    display[col] = display[col].map(lambda x: pct(x, 1))
-            if "Brier Score" in display.columns:
-                display["Brier Score"] = display["Brier Score"].map(lambda x: num(x, 4))
-            st.dataframe(display, hide_index=True, use_container_width=True)
-
-            if {"scope", "accuracy", "f1_up", "brier_score"}.issubset(asset_metrics.columns):
-                chart = asset_metrics.melt(
-                    id_vars="scope", value_vars=["accuracy", "f1_up"],
-                    var_name="Metric", value_name="Score"
-                )
-                chart["Metric"] = chart["Metric"].map({
-                    "accuracy": "Accuracy", "f1_up": "F1 (UP)"
-                })
-                fig = px.bar(
-                    chart, x="scope", y="Score", color="Metric", barmode="group",
-                    title="Classification performance by asset",
-                )
-                fig.update_yaxes(tickformat=".0%", range=[0, 1])
-                themed_chart(fig, use_container_width=True)
-
-        st.markdown("### Prediction outcome history")
-        if details is not None and not details.empty:
-            history = details.copy()
-            if "prediction_date" in history.columns:
-                history["prediction_date"] = pd.to_datetime(history["prediction_date"], errors="coerce")
-            if "is_correct" in history.columns:
-                history["is_correct"] = pd.to_numeric(history["is_correct"], errors="coerce")
-                history["Result"] = np.where(history["is_correct"] == 1, "Correct", "Incorrect")
-            if {"prediction_date", "is_correct"}.issubset(history.columns):
-                trend = history.groupby("prediction_date", as_index=False)["is_correct"].mean()
-                fig = px.line(
-                    trend, x="prediction_date", y="is_correct", markers=True,
-                    title="Daily prediction accuracy across evaluated assets",
-                )
-                fig.update_yaxes(tickformat=".0%", range=[0, 1])
-                themed_chart(fig, use_container_width=True)
-            show_cols = [c for c in [
-                "prediction_date", "asset", "experiment", "probability_up",
-                "direction", "actual_up", "is_correct", "brier_loss"
-            ] if c in history.columns]
-            if show_cols:
-                st.dataframe(history[show_cols].tail(100), hide_index=True, use_container_width=True)
-        st.caption(
-            "Brier score is a probability error metric; lower is better. "
-            "Accuracy and F1 are historical out-of-sample measurements, not guarantees."
-        )
-
-
-# ============================================================
-# BACKTESTING
-# ============================================================
-
-elif page == "Backtesting":
-
-    st.title("📈 Backtesting & Strategy Analysis")
-    st.write(
-        "Historical strategy simulations, not live returns."
-    )
-
-    summary = read_csv(BACKTEST_DIR / "multi_source_portfolio_summary.csv")
-    if summary is None or summary.empty:
-        show_missing("Backtest summary not found: backtests/multi_source_portfolio_summary.csv")
-    else:
-        required = {"strategy", "sharpe"}
-        if not required.issubset(summary.columns):
-            st.error("The backtest summary is missing required columns: strategy and/or sharpe.")
-        else:
-            data = summary.copy()
-            numeric_cols = [
-                "annualized_return", "annualized_volatility", "sharpe",
-                "sortino", "max_drawdown", "average_turnover",
-                "total_transaction_cost", "rebalance_days"
-            ]
-            for col in numeric_cols:
-                if col in data.columns:
-                    data[col] = pd.to_numeric(data[col], errors="coerce")
-
-            filters = st.columns(3)
-            strategies = sorted(data["strategy"].dropna().astype(str).unique())
-            selected_strategies = filters[0].multiselect(
-                "Strategy", strategies, default=strategies
-            )
-            features = sorted(data["feature_set"].dropna().astype(str).unique()) if "feature_set" in data else []
-            selected_features = filters[1].multiselect(
-                "Feature set", features, default=features
-            ) if features else []
-            rebalance_values = sorted(data["rebalance_days"].dropna().unique().tolist()) if "rebalance_days" in data else []
-            selected_rebalances = filters[2].multiselect(
-                "Rebalance (days)", rebalance_values, default=rebalance_values
-            ) if rebalance_values else []
-
-            filtered = data[data["strategy"].astype(str).isin(selected_strategies)]
-            if features:
-                filtered = filtered[filtered["feature_set"].astype(str).isin(selected_features)]
-            if rebalance_values:
-                filtered = filtered[filtered["rebalance_days"].isin(selected_rebalances)]
-
-            if filtered.empty:
-                pass
-            else:
-                best = filtered.sort_values("sharpe", ascending=False).iloc[0]
-                c1, c2, c3, c4, c5 = st.columns(5)
-                c1.metric("Top Sharpe", num(best.get("sharpe"), 3))
-                c2.metric("Annualized Return", pct(best.get("annualized_return"), 2))
-                c3.metric("Annualized Volatility", pct(best.get("annualized_volatility"), 2))
-                c4.metric("Maximum Drawdown", pct(best.get("max_drawdown"), 2))
-                c5.metric("Total Transaction Cost", pct(best.get("total_transaction_cost"), 3))
-
-                st.markdown("### Risk and return comparison")
-                if {"annualized_return", "annualized_volatility", "strategy"}.issubset(filtered.columns):
-                    plot_df = filtered.copy()
-                    if "feature_set" in plot_df:
-                        plot_df["Configuration"] = plot_df["strategy"].astype(str) + " · " + plot_df["feature_set"].astype(str)
-                    else:
-                        plot_df["Configuration"] = plot_df["strategy"].astype(str)
-                    fig = px.scatter(
-                        plot_df, x="annualized_volatility", y="annualized_return",
-                        color="strategy", symbol="feature_set" if "feature_set" in plot_df else None,
-                        hover_data=[c for c in ["rebalance_days", "sharpe", "sortino", "max_drawdown"] if c in plot_df.columns],
-                        labels={"annualized_volatility": "Annualized volatility", "annualized_return": "Annualized return"},
-                        title="Return vs. volatility by backtest configuration",
-                    )
-                    fig.update_xaxes(tickformat=".0%")
-                    fig.update_yaxes(tickformat=".0%")
-                    themed_chart(fig, use_container_width=True)
-
-                st.markdown("### Sharpe ratio by strategy")
-                if "feature_set" in filtered and "rebalance_days" in filtered:
-                    fig = px.bar(
-                        filtered, x="rebalance_days", y="sharpe", color="strategy",
-                        facet_col="feature_set", barmode="group",
-                        title="Sharpe ratio across rebalance frequencies",
-                    )
-                    themed_chart(fig, use_container_width=True)
-
-                st.markdown("### Full backtest results")
-                preferred = [
-                    "feature_set", "strategy", "rebalance_days", "annualized_return",
-                    "annualized_volatility", "sharpe", "sortino", "max_drawdown",
-                    "average_turnover", "total_transaction_cost"
-                ]
-                cols = [c for c in preferred if c in filtered.columns]
-                table = filtered[cols].sort_values("sharpe", ascending=False).copy()
-                for col in ["annualized_return", "annualized_volatility", "max_drawdown", "average_turnover", "total_transaction_cost"]:
-                    if col in table.columns:
-                        table[col] = table[col].map(lambda x: pct(x, 2 if col != "total_transaction_cost" else 3))
-                for col in ["sharpe", "sortino"]:
-                    if col in table.columns:
-                        table[col] = table[col].map(lambda x: num(x, 3))
-                st.dataframe(table, hide_index=True, use_container_width=True)
-
-            st.markdown("### Sensitivity analysis")
-            sensitivity_files = {
-                "Transaction-cost sensitivity": BACKTEST_DIR / "transaction_cost_sensitivity.csv",
-                "Probability constraint (φ) sensitivity": BACKTEST_DIR / "phi_sensitivity.csv",
-            }
-            tabs = st.tabs(list(sensitivity_files.keys()))
-            for tab, (label, path) in zip(tabs, sensitivity_files.items()):
-                with tab:
-                    sensitivity = read_csv(path)
-                    if sensitivity is None or sensitivity.empty:
-                        st.caption(f"No saved results found for {label}: {path.name}")
-                    else:
-                        st.dataframe(sensitivity, hide_index=True, use_container_width=True)
-
-
 
 # ============================================================
 # PORTFOLIO ALLOCATION
@@ -1660,6 +1444,51 @@ elif page == "Portfolio Allocation":
         f"{TRANSACTION_COST:.1%} transaction cost · "
         f"φ = {PHI:.2f}"
     )
+
+elif page == "About & Support":
+    st.title("About & Support")
+    st.write("CryptoTrack brings market prices, daily forecasts, technical charts and portfolio allocation together in one place.")
+    main, side = st.columns([1.5, 1], gap="large")
+    with main:
+        st.subheader("What you can do")
+        st.markdown("""
+- Follow seven cryptocurrencies and their latest available prices.
+- Explore price history and technical indicators.
+- View daily directional forecasts and their probabilities.
+- Explore model-based portfolio allocations.
+- Catch up on market news and headline sentiment on the Overview page.
+""")
+    with side:
+        st.subheader("Data & forecasts")
+        st.write("Market quotes are provided by CoinGecko when available. Forecasts use daily data and are separate from live quotes. News sentiment is based on headline keywords.")
+        st.caption("Forecasts and allocations are informational, not financial advice. Prices can change rapidly and predictions can be wrong.")
+    st.divider()
+    st.subheader("Help & support")
+    with st.expander("Why are live prices sometimes unavailable?"):
+        st.write("The market data provider may be temporarily unavailable or rate-limited. CryptoTrack can display available daily closing prices instead. Use Refresh prices on the Overview page to try again.")
+    with st.expander("How often are forecasts updated?"):
+        st.write("Forecasts are generated by the daily prediction pipeline. Check the displayed source date and generation timestamp to see how recent a forecast is.")
+    with st.expander("What does the UP probability mean?"):
+        st.write("It is the model's estimated probability of upward movement over the selected forecast horizon, not a guaranteed outcome or an expected percentage price increase.")
+    with st.expander("How do I change the currency or theme?"):
+        st.write("Use the currency and theme selectors in the header. Currency selection changes display values, not the underlying model.")
+    st.subheader("Share feedback")
+    st.caption("Feedback is saved locally on this installation. It is not sent to an external support service.")
+    with st.form("ct_support_feedback", clear_on_submit=True):
+        category = st.selectbox("Topic", ["Suggestion", "Report a bug", "Data or forecast issue", "Other"])
+        message = st.text_area("Your feedback", max_chars=2000, placeholder="Tell us what could work better…")
+        submitted = st.form_submit_button("Save feedback")
+    if submitted:
+        if not message.strip():
+            st.error("Please enter your feedback before saving.")
+        else:
+            try:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with (DATA_DIR / "support_feedback.jsonl").open("a", encoding="utf-8") as feedback_file:
+                    feedback_file.write(json.dumps({"created_at_utc": pd.Timestamp.now(tz="UTC").isoformat(), "category": category, "message": message.strip()}, ensure_ascii=False) + "\n")
+                st.success("Thank you. Your feedback has been saved locally.")
+            except OSError:
+                st.error("Feedback could not be saved. Please check the application's folder permissions.")
 
 # ============================================================
 # END
